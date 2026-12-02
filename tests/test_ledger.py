@@ -9,11 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import db, services  # noqa: E402
 from app.services import ChangeRejected  # noqa: E402
+from tests.conftest import MAPPING  # noqa: E402
 
-MAPPING = (
-    "A,011,耕地\nA,012,园地\nA,021,林地\nA,031,建设用地\nA,041,水域\n"
-    "B,0101,耕地\nB,0201,园地\nB,0301,林地\nB,0401,建设用地\nB,0501,水域\n"
-)
 CLASSES = {
     ("A", "011"): "耕地",
     ("A", "012"): "园地",
@@ -44,13 +41,6 @@ def grid(rows):
         "\n".join(",".join("" if c is None else c for c in row) for row in rows)
         + "\n"
     ).encode("utf-8")
-
-
-@pytest.fixture()
-def loaded(app):
-    with app.app_context():
-        services.apply_mapping(MAPPING)
-    return app
 
 
 def township_id(app, name):

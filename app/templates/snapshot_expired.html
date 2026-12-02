@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}矩阵快照已失效{% endblock %}
+{% block content %}
+<h1>矩阵快照已失效</h1>
+<section class="panel error" aria-live="assertive">
+  <h2>本乡镇的矩阵已发生变化</h2>
+  <p>打开本页时固定的转移矩阵已取不到：本乡镇的图幅或所用对照在此期间发生了变更，
+     或快照已过期。为避免把两版数据混在一起，当前请求未返回矩阵。</p>
+  <p><a href="{{ refresh_url }}">刷新本页</a>，按最新已提交状态重新打开矩阵快照。</p>
+  <p class="muted"><a href="{{ url_for('main.index') }}">返回台账</a></p>
+</section>
+{% endblock %}

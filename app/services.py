@@ -11,8 +11,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
+import secrets
 import sqlite3
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -22,6 +25,7 @@ PERIODS = ("A", "B")
 CELL_AREA_M2 = 100
 CODE_MAX_LEN = 64
 NAME_MAX_LEN = 80
+MATRIX_PAGE_SIZE = 20
 
 
 class ChangeRejected(Exception):
@@ -376,101 +380,339 @@ SELECT ma.land_class AS class_a,
 """
 
 
-def transitions_for_township(township_id: int) -> dict | None:
-    """Read one committed snapshot: version, sheets, matrix, missing cells."""
-    with db.read_tx() as conn:
-        version = db.get_version(conn)
-        township = conn.execute(
-            "SELECT id, name FROM townships WHERE id = ?", (township_id,)
-        ).fetchone()
-        if township is None:
-            return None
-        sheets = [
-            dict(row)
-            for row in conn.execute(
-                "SELECT id, name, rows, cols, cells, miss_a, miss_b, miss_both,"
-                " updated_at FROM sheets WHERE township_id = ? ORDER BY name",
-                (township_id,),
-            )
-        ]
-        transitions = [
-            dict(row)
-            for row in conn.execute(TRANSITION_SQL, (township_id,))
-        ]
-        missing = conn.execute(
-            "SELECT COALESCE(SUM(miss_a),0) AS miss_a,"
-            " COALESCE(SUM(miss_b),0) AS miss_b,"
-            " COALESCE(SUM(miss_both),0) AS miss_both,"
-            " COALESCE(SUM(cells),0) AS cells"
-            " FROM sheets WHERE township_id = ?",
-            (township_id,),
-        ).fetchone()
-        pair_cells = sum(t["cells"] for t in transitions)
-        transitions = [
-            {
-                "class_a": t["class_a"],
-                "class_b": t["class_b"],
-                "cells": t["cells"],
-                "area_m2": t["cells"] * CELL_AREA_M2,
-            }
-            for t in transitions
-        ]
-        classes_a = sorted({t["class_a"] for t in transitions})
-        classes_b = sorted({t["class_b"] for t in transitions})
-        counts = {
-            (t["class_a"], t["class_b"]): t["cells"] for t in transitions
-        }
+@dataclass(frozen=True)
+class TownshipState:
+    """One coherent read of a township, without expanding the whole matrix."""
+
+    version: int
+    township: dict
+    sheets: list[dict]
+    transitions: list[dict]
+    pair_cells: int
+    missing: dict
+    classes_a: tuple[str, ...]
+    classes_b: tuple[str, ...]
+    counts: dict[tuple[str, str], int]
+    row_totals: dict[str, int]
+    col_totals: dict[str, int]
+    grand: int
+
+    def payload(self) -> dict:
+        """The original full-matrix JSON shape (kept for the transition API)."""
         matrix = {
-            "classes_a": classes_a,
-            "classes_b": classes_b,
+            "classes_a": list(self.classes_a),
+            "classes_b": list(self.classes_b),
             "rows": [
                 {
                     "class_a": class_a,
                     "cells": [
-                        counts.get((class_a, class_b), 0) for class_b in classes_b
+                        self.counts.get((class_a, class_b), 0)
+                        for class_b in self.classes_b
                     ],
-                    "total": sum(
-                        counts.get((class_a, class_b), 0)
-                        for class_b in classes_b
-                    ),
+                    "total": self.row_totals.get(class_a, 0),
                 }
-                for class_a in classes_a
+                for class_a in self.classes_a
             ],
-            "totals": [
-                sum(counts.get((class_a, class_b), 0) for class_a in classes_a)
-                for class_b in classes_b
-            ],
-            "grand": sum(counts.values()),
+            "totals": [self.col_totals.get(class_b, 0) for class_b in self.classes_b],
+            "grand": self.grand,
         }
         return {
-            "version": version,
-            "township": {"id": township["id"], "name": township["name"]},
-            "sheets": sheets,
-            "transitions": transitions,
+            "version": self.version,
+            "township": self.township,
+            "sheets": self.sheets,
+            "transitions": self.transitions,
             "matrix": matrix,
-            "pair_cells": pair_cells,
-            "pair_area_m2": pair_cells * CELL_AREA_M2,
-            "missing": {
-                "cells": missing["cells"],
-                "miss_a": missing["miss_a"],
-                "miss_b": missing["miss_b"],
-                "miss_both": missing["miss_both"],
-                # A cell blank in either period counts once here.
-                "any_cells": missing["miss_a"]
-                + missing["miss_b"]
-                - missing["miss_both"],
-                "any_area_m2": (
-                    missing["miss_a"]
-                    + missing["miss_b"]
-                    - missing["miss_both"]
-                )
-                * CELL_AREA_M2,
-                "a_area_m2": missing["miss_a"] * CELL_AREA_M2,
-                "b_area_m2": missing["miss_b"] * CELL_AREA_M2,
-                "both_cells": missing["miss_both"],
-                "both_area_m2": missing["miss_both"] * CELL_AREA_M2,
-            },
+            "pair_cells": self.pair_cells,
+            "pair_area_m2": self.pair_cells * CELL_AREA_M2,
+            "missing": self.missing,
         }
+
+
+def _load_township_state(
+    conn: sqlite3.Connection, township_id: int
+) -> TownshipState | None:
+    """Read version, sheets, transitions and missing counts from one snapshot."""
+    version = db.get_version(conn)
+    township = conn.execute(
+        "SELECT id, name FROM townships WHERE id = ?", (township_id,)
+    ).fetchone()
+    if township is None:
+        return None
+    sheets = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT id, name, rows, cols, cells, miss_a, miss_b, miss_both,"
+            " updated_at FROM sheets WHERE township_id = ? ORDER BY name",
+            (township_id,),
+        )
+    ]
+    transitions = [
+        dict(row) for row in conn.execute(TRANSITION_SQL, (township_id,))
+    ]
+    missing = conn.execute(
+        "SELECT COALESCE(SUM(miss_a),0) AS miss_a,"
+        " COALESCE(SUM(miss_b),0) AS miss_b,"
+        " COALESCE(SUM(miss_both),0) AS miss_both,"
+        " COALESCE(SUM(cells),0) AS cells"
+        " FROM sheets WHERE township_id = ?",
+        (township_id,),
+    ).fetchone()
+    pair_cells = sum(t["cells"] for t in transitions)
+    transitions = [
+        {
+            "class_a": t["class_a"],
+            "class_b": t["class_b"],
+            "cells": t["cells"],
+            "area_m2": t["cells"] * CELL_AREA_M2,
+        }
+        for t in transitions
+    ]
+    classes_a = tuple(sorted({t["class_a"] for t in transitions}))
+    classes_b = tuple(sorted({t["class_b"] for t in transitions}))
+    counts = {(t["class_a"], t["class_b"]): t["cells"] for t in transitions}
+    row_totals = {
+        class_a: sum(counts.get((class_a, class_b), 0) for class_b in classes_b)
+        for class_a in classes_a
+    }
+    col_totals = {
+        class_b: sum(counts.get((class_a, class_b), 0) for class_a in classes_a)
+        for class_b in classes_b
+    }
+    return TownshipState(
+        version=version,
+        township={"id": township["id"], "name": township["name"]},
+        sheets=sheets,
+        transitions=transitions,
+        pair_cells=pair_cells,
+        missing={
+            "cells": missing["cells"],
+            "miss_a": missing["miss_a"],
+            "miss_b": missing["miss_b"],
+            "miss_both": missing["miss_both"],
+            # A cell blank in either period counts once here.
+            "any_cells": missing["miss_a"] + missing["miss_b"] - missing["miss_both"],
+            "any_area_m2": (
+                missing["miss_a"] + missing["miss_b"] - missing["miss_both"]
+            )
+            * CELL_AREA_M2,
+            "a_area_m2": missing["miss_a"] * CELL_AREA_M2,
+            "b_area_m2": missing["miss_b"] * CELL_AREA_M2,
+            "both_cells": missing["miss_both"],
+            "both_area_m2": missing["miss_both"] * CELL_AREA_M2,
+        },
+        classes_a=classes_a,
+        classes_b=classes_b,
+        counts=counts,
+        row_totals=row_totals,
+        col_totals=col_totals,
+        grand=sum(counts.values()),
+    )
+
+
+def transitions_for_township(township_id: int) -> dict | None:
+    """Read one committed snapshot: version, sheets, full matrix, missing cells."""
+    with db.read_tx() as conn:
+        state = _load_township_state(conn, township_id)
+        return None if state is None else state.payload()
+
+
+@dataclass(frozen=True)
+class MatrixSnapshot:
+    """A township matrix fixed when the page was opened."""
+
+    token: str
+    township_id: int
+    version: int
+    fingerprint: str
+    state: TownshipState
+
+
+# Live snapshots per township, newest first.  Opening the page in another tab
+# joins the same matrix while the fingerprint is unchanged; once this
+# township's own inputs change, the new matrix replaces the old one so stale
+# tokens get an explicit "refresh" prompt instead of silently mixing versions.
+_SNAPSHOTS: dict[int, "OrderedDict[str, MatrixSnapshot]"] = {}
+_SNAPSHOTS_LOCK = threading.Lock()
+
+
+def _township_fingerprint(
+    conn: sqlite3.Connection, township_id: int
+) -> str | None:
+    """Fingerprint only the inputs that can change this township's matrix.
+
+    Sheet identity/checksums and the mapping of codes actually used by this
+    township are included.  Other townships' sheets and mappings for unused
+    codes are deliberately excluded, so paging survives unrelated changes.
+    """
+    town = conn.execute(
+        "SELECT name FROM townships WHERE id = ?", (township_id,)
+    ).fetchone()
+    if town is None:
+        return None
+    parts: list = [["township", town["name"]]]
+    for row in conn.execute(
+        "SELECT name, rows, cols, cells, miss_a, miss_b, miss_both,"
+        " checksum_a, checksum_b FROM sheets"
+        " WHERE township_id = ? ORDER BY name",
+        (township_id,),
+    ):
+        parts.append(
+            [
+                "sheet",
+                row["name"],
+                row["rows"],
+                row["cols"],
+                row["cells"],
+                row["miss_a"],
+                row["miss_b"],
+                row["miss_both"],
+                row["checksum_a"],
+                row["checksum_b"],
+            ]
+        )
+    for period, column in (("A", "code_a"), ("B", "code_b")):
+        used = conn.execute(
+            "SELECT sp." + column + " AS code, m.land_class AS land_class"
+            " FROM summary_pairs sp"
+            " JOIN sheets s ON s.id = sp.sheet_id"
+            " LEFT JOIN mapping m ON m.period = ? AND m.code = sp." + column +
+            " WHERE s.township_id = ?"
+            " GROUP BY sp." + column + ", m.land_class"
+            " ORDER BY sp." + column + ", m.land_class",
+            (period, township_id),
+        )
+        parts.append(
+            ["mapping", period, [[row["code"], row["land_class"]] for row in used]]
+        )
+    return hashlib.sha256(
+        json.dumps(parts, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def open_matrix_snapshot(township_id: int) -> MatrixSnapshot | None:
+    """Fix the current matrix for later page requests.
+
+    Reopening while nothing relevant changed reuses the live snapshot (same
+    token), so several tabs share one matrix instead of expiring each other.
+    """
+    with db.read_tx() as conn:
+        state = _load_township_state(conn, township_id)
+        if state is None:
+            return None
+        fingerprint = _township_fingerprint(conn, township_id)
+    assert fingerprint is not None
+    with _SNAPSHOTS_LOCK:
+        tokens = _SNAPSHOTS.setdefault(township_id, OrderedDict())
+        for existing in tokens.values():
+            if existing.fingerprint == fingerprint:
+                # Same matrix as an open tab: share its token and snapshot.
+                tokens.move_to_end(existing.token)
+                return existing
+        snapshot = MatrixSnapshot(
+            token=secrets.token_urlsafe(24),
+            township_id=township_id,
+            version=state.version,
+            fingerprint=fingerprint,
+            state=state,
+        )
+        tokens[snapshot.token] = snapshot
+        # A changed township starts a new matrix; older tokens must not page on
+        # into it.  Dropping them here also keeps the per-township cache small.
+        while len(tokens) > 1:
+            tokens.popitem(last=False)
+        return snapshot
+
+
+def get_matrix_snapshot(token: str, township_id: int) -> MatrixSnapshot | None:
+    if not token:
+        return None
+    with _SNAPSHOTS_LOCK:
+        tokens = _SNAPSHOTS.get(township_id)
+        if tokens is None:
+            return None
+        snapshot = tokens.get(token)
+        if snapshot is not None:
+            tokens.move_to_end(token)
+        return snapshot
+
+
+def drop_matrix_snapshot(token: str) -> None:
+    with _SNAPSHOTS_LOCK:
+        for tokens in _SNAPSHOTS.values():
+            tokens.pop(token, None)
+
+
+def snapshot_is_current(snapshot: MatrixSnapshot) -> bool:
+    """Whether this township's matrix inputs are still exactly as at opening."""
+    with db.read_tx() as conn:
+        return (
+            _township_fingerprint(conn, snapshot.township_id)
+            == snapshot.fingerprint
+        )
+
+
+def _window(total: int, page: int) -> tuple[int, int, int]:
+    pages = max(1, (total + MATRIX_PAGE_SIZE - 1) // MATRIX_PAGE_SIZE)
+    page = min(max(1, page), pages)
+    start = (page - 1) * MATRIX_PAGE_SIZE
+    return page, pages, start
+
+
+def snapshot_page(
+    snapshot: MatrixSnapshot, page_a: int, page_b: int
+) -> dict:
+    """Expand only the requested A-row × B-column window of the snapshot."""
+    state = snapshot.state
+    page_a, pages_a, start_a = _window(len(state.classes_a), page_a)
+    page_b, pages_b, start_b = _window(len(state.classes_b), page_b)
+    window_a = state.classes_a[start_a : start_a + MATRIX_PAGE_SIZE]
+    window_b = state.classes_b[start_b : start_b + MATRIX_PAGE_SIZE]
+    set_a = set(window_a)
+    set_b = set(window_b)
+    matrix = {
+        "classes_a": list(window_a),
+        "classes_b": list(window_b),
+        "rows": [
+            {
+                "class_a": class_a,
+                "cells": [
+                    state.counts.get((class_a, class_b), 0)
+                    for class_b in window_b
+                ],
+                # Totals stay whole-table even though cells are windowed.
+                "total": state.row_totals.get(class_a, 0),
+            }
+            for class_a in window_a
+        ],
+        "totals": [state.col_totals.get(class_b, 0) for class_b in window_b],
+        "grand": state.grand,
+    }
+    details = [
+        transition
+        for transition in state.transitions
+        if transition["class_a"] in set_a and transition["class_b"] in set_b
+    ]
+    return {
+        "version": state.version,
+        "township": state.township,
+        "sheets": state.sheets,
+        "matrix": matrix,
+        "details": details,
+        "pair_cells": state.pair_cells,
+        "pair_area_m2": state.pair_cells * CELL_AREA_M2,
+        "missing": state.missing,
+        "snapshot_token": snapshot.token,
+        "has_transitions": bool(state.transitions),
+        "paging": {
+            "page_size": MATRIX_PAGE_SIZE,
+            "page_a": page_a,
+            "pages_a": pages_a,
+            "page_b": page_b,
+            "pages_b": pages_b,
+            "classes_a": len(state.classes_a),
+            "classes_b": len(state.classes_b),
+        },
+    }
 
 
 def list_townships() -> dict:

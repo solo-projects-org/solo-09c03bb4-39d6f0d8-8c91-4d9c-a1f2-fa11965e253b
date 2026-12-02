@@ -98,11 +98,36 @@ def edit_mapping():
 
 @bp.get("/townships/<int:township_id>")
 def township_detail(township_id: int):
-    data = services.transitions_for_township(township_id)
-    if data is None:
-        return ("乡镇不存在。", 404)
+    token = request.args.get("token", "")
+    page_a = request.args.get("page_a", type=int) or 1
+    page_b = request.args.get("page_b", type=int) or 1
+
+    if token:
+        snapshot = services.get_matrix_snapshot(token, township_id)
+        if snapshot is None:
+            return _snapshot_expired(township_id)
+        if not services.snapshot_is_current(snapshot):
+            services.drop_matrix_snapshot(token)
+            return _snapshot_expired(township_id)
+    else:
+        snapshot = services.open_matrix_snapshot(township_id)
+        if snapshot is None:
+            return ("乡镇不存在。", 404)
+
+    data = services.snapshot_page(snapshot, page_a, page_b)
     return render_template(
         "township.html", data=data, cell_area=CELL_AREA_M2
+    )
+
+
+def _snapshot_expired(township_id: int):
+    """The opening matrix is gone or outdated: never fall back to live data."""
+    return (
+        render_template(
+            "snapshot_expired.html",
+            refresh_url=url_for("main.township_detail", township_id=township_id),
+        ),
+        409,
     )
 
 

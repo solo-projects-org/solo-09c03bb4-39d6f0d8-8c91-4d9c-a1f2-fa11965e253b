@@ -4,7 +4,7 @@
 <h1>{{ data.township.name }} · 地类转移面积</h1>
 <p class="muted">
   <a href="{{ url_for('main.index') }}">返回台账</a> ·
-  本次取数基于同一已提交状态版本 <strong id="version">{{ data.version }}</strong> ·
+  本次取数基于打开本页时固定的矩阵快照 <strong id="version">{{ data.version }}</strong> ·
   每格 {{ cell_area }} 平方米
 </p>
 
@@ -42,13 +42,35 @@
 
 <section class="panel">
   <h2>转移面积矩阵（格数 / 平方米）</h2>
-  {% if data.transitions %}
+  {% if data.has_transitions %}
+  {% set paging = data.paging %}
+  <p class="muted">
+    A 期共 {{ paging.classes_a }} 个地类、B 期共 {{ paging.classes_b }} 个地类；
+    每轴每页最多 {{ paging.page_size }} 个。矩阵与逐对明细均按打开时快照取当前窗口，
+    行列合计与总计按全表计算。
+  </p>
+
+  <div class="matrix-axis">
+    <span>A 期行：第 {{ paging.page_a }} / {{ paging.pages_a }} 页</span>
+    {% if paging.pages_a > 1 %}
+      {% if paging.page_a > 1 %}<a href="{{ url_for('main.township_detail', township_id=data.township.id, token=data.snapshot_token, page_a=paging.page_a - 1, page_b=paging.page_b) }}">上一页</a>{% endif %}
+      {% if paging.page_a < paging.pages_a %}<a href="{{ url_for('main.township_detail', township_id=data.township.id, token=data.snapshot_token, page_a=paging.page_a + 1, page_b=paging.page_b) }}">下一页</a>{% endif %}
+    {% endif %}
+  </div>
+  <div class="matrix-axis">
+    <span>B 期列：第 {{ paging.page_b }} / {{ paging.pages_b }} 页</span>
+    {% if paging.pages_b > 1 %}
+      {% if paging.page_b > 1 %}<a href="{{ url_for('main.township_detail', township_id=data.township.id, token=data.snapshot_token, page_a=paging.page_a, page_b=paging.page_b - 1) }}">上一页</a>{% endif %}
+      {% if paging.page_b < paging.pages_b %}<a href="{{ url_for('main.township_detail', township_id=data.township.id, token=data.snapshot_token, page_a=paging.page_a, page_b=paging.page_b + 1) }}">下一页</a>{% endif %}
+    {% endif %}
+  </div>
+
   <div class="scroll">
   <table class="matrix">
     <thead>
       <tr><th>A 期 \ B 期</th>
         {% for b in data.matrix.classes_b %}<th>{{ b }}</th>{% endfor %}
-        <th>合计</th></tr>
+        <th>行合计</th></tr>
     </thead>
     <tbody>
       {% for row in data.matrix.rows %}
@@ -61,7 +83,7 @@
       </tr>
       {% endfor %}
       <tr class="total-row">
-        <th>合计</th>
+        <th>列合计</th>
         {% for cells in data.matrix.totals %}
         <td>{{ cells }}<small>{{ cells * cell_area }}</small></td>
         {% endfor %}
@@ -71,15 +93,19 @@
   </table>
   </div>
 
-  <h3>逐对明细</h3>
+  <h3>逐对明细（当前窗口）</h3>
+  {% if data.details %}
   <table>
     <thead><tr><th>A 期地类</th><th>B 期地类</th><th>方格数</th><th>面积（m²）</th></tr></thead>
     <tbody>
-      {% for t in data.transitions %}
+      {% for t in data.details %}
       <tr><td>{{ t.class_a }}</td><td>{{ t.class_b }}</td><td>{{ t.cells }}</td><td>{{ t.area_m2 }}</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  {% else %}
+  <p class="muted">当前窗口内没有发生转移的格，窗口内矩阵格均为 0。</p>
+  {% endif %}
   {% else %}
   <p class="muted">该乡镇尚无两期皆有代码的方格。</p>
   {% endif %}
